@@ -11,8 +11,10 @@
   },
   "nba_players": {
     "ok": false,
-    "error": "Αποτυχία σύνδεσης στο https://stats.nba.com/stats/leaguegamelog: HTTPSConnectionPool(host='stats.nba.com', port=443): Read timed out. (read timeout=25)",
-    "time": "2026-12-07T15:58:03.066487+00:00"
+    "count": 0,
+    "saved": false,
+    "fallback": true,
+    "time": "2026-12-07T16:08:57.545835+00:00"
   },
   "nba_teams": {
     "ok": true,
@@ -21,8 +23,10 @@
   },
   "euro_players": {
     "ok": false,
-    "error": "Αποτυχία σύνδεσης στο https://www.euroleaguebasketball.net/el/euroleague/: 429 Client Error: Too Many Requests for url: https://www.euroleaguebasketball.net/el/euroleague/",
-    "time": "2026-12-07T15:58:03.066487+00:00"
+    "count": 0,
+    "saved": false,
+    "fallback": true,
+    "time": "2026-12-07T16:08:57.545835+00:00"
   },
   "euro_teams": {
     "ok": true,
@@ -36,12 +40,18 @@
   },
   "nba_predictions": {
     "ok": false,
-    "error": "Αποτυχία σύνδεσης στο https://stats.nba.com/stats/leaguegamelog: HTTPSConnectionPool(host='stats.nba.com', port=443): Read timed out. (read timeout=25)",
-    "time": "2026-12-07T15:58:03.066487+00:00"
+    "count": 0,
+    "saved": false,
+    "fallback": true,
+    "warning": "Αποτυχία σύνδεσης στο https://stats.nba.com/stats/leaguegamelog: HTTPSConnectionPool(host='stats.nba.com', port=443): Read timed out. (read timeout=40)",
+    "time": "2026-12-07T16:08:57.545835+00:00"
   },
   "euro_predictions": {
-    "ok": false,
-    "error": "Αποτυχία σύνδεσης στο https://www.euroleaguebasketball.net/el/euroleague/: 429 Client Error: Too Many Requests for url: https://www.euroleaguebasketball.net/el/euroleague/",
-    "time": "2026-12-07T15:58:03.066487+00:00"
+    "ok": true,
+    "count": 0,
+    "saved": false,
+    "fallback": true,
+    "warning": "Αποτυχία σύνδεσης στο https://www.euroleaguebasketball.net/el/euroleague/: 429 Client Error: Too Many Requests for url: https://www.euroleaguebasketball.net/el/euroleague/",
+    "time": "2026-12-07T16:08:57.545835+00:00"
   }
 }
