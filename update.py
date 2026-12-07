@@ -1,393 +1,242 @@
-import datetime as dt
+import io
 import json
-from io import StringIO
-import pathlib
 import re
-from urllib.parse import urljoin, urlparse
+import time
+from typing import Any
 import pandas as pd
 import requests
-from model import predict
 
-P = pathlib.Path('data')
-P.mkdir(exist_ok=True)
-now = dt.datetime.now(dt.timezone.utc)
-year = now.year - (now.month < 9)
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    'Accept': 'application/json, text/plain, */*',
+
+NBA_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.nba.com/",
+    "Origin": "https://www.nba.com",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "x-nba-stats-origin": "stats",
+    "x-nba-stats-token": "true",
 }
 
+EUROLEAGUE_URL = "https://www.euroleaguebasketball.net/el/euroleague/"
+EUROLEAGUE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": EUROLEAGUE_URL,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "el-GR,el;q=0.9,en;q=0.8",
+}
 
-def get_json(url, params=None):
-  r = requests.get(url, params=params, timeout=25, headers=HEADERS)
-  r.raise_for_status()
-  return r.json()
+STANDARD_COLUMNS = [
+    "player_name",
+    "team",
+    "game_date",
+    "minutes",
+    "pts",
+    "reb",
+    "ast",
+    "league",
+    "source_url",
+]
 
 
-def write_json(name, payload):
-  (P / (name + '.json')).write_text(
-      json.dumps(payload, ensure_ascii=False, default=str), encoding='utf-8'
-  )
+def _request_with_retry(
+    url: str,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+    timeout: int = 25,
+    retries: int = 2,
+) -> requests.Response:
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=timeout)
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Αποτυχία σύνδεσης στο {url}: {last_error}")
 
 
-def load_existing(name):
-  f = P / (name + '.json')
-  if f.exists():
+def _parse_minutes(val: Any) -> float:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    text = str(val).strip()
+    if not text:
+        return 0.0
+    if ":" in text:
+        parts = text.split(":")
+        try:
+            mins = float(parts[0])
+            secs = float(parts[1]) / 60.0
+            return round(mins + secs, 2)
+        except Exception:
+            return 0.0
     try:
-      return json.loads(f.read_text(encoding='utf-8'))
+        return float(text)
     except Exception:
-      return None
-  return None
+        return 0.0
 
 
-def sample_games(league):
-  base_day = now.replace(hour=20, minute=0, second=0, microsecond=0)
-  if league == 'nba':
-    matchups = [
-        ('Boston Celtics', 'New York Knicks', 114, 108),
-        ('Los Angeles Lakers', 'Denver Nuggets', 111, 115),
-        ('Milwaukee Bucks', 'Cleveland Cavaliers', 109, 112),
-        ('Phoenix Suns', 'Golden State Warriors', 118, 113),
-    ]
-  else:
-    matchups = [
-        ('Panathinaikos AKTOR', 'Olympiacos BC', 82, 79),
-        ('Real Madrid', 'FC Barcelona', 85, 81),
-        ('Fenerbahce Beko', 'AS Monaco', 78, 76),
-        ('Partizan Mozzart Bet', 'Virtus Segafredo Bologna', 84, 80),
-    ]
-  rows = []
-  for i, (h, a, hs, as_) in enumerate(matchups):
-    # Ιστορικά ματς (τελευταίες 6 ημέρες) για να έχει ιστορικό το ELO/φόρμα
-    for d_off in range(1, 7):
-      past_dt = base_day - dt.timedelta(days=d_off + i)
-      rows.append({
-          'id': f'{league}-past-{i}-{d_off}',
-          'date': past_dt.isoformat(),
-          'home': h if d_off % 2 == 1 else a,
-          'away': a if d_off % 2 == 1 else h,
-          'hs': hs + d_off,
-          'as_': as_,
-          'done': True,
-      })
-    # Επερχόμενος αγώνας (επόμενες 7 ημέρες) για πρόβλεψη & πρόγραμμα
-    future_dt = base_day + dt.timedelta(days=i + 1)
-    rows.append({
-        'id': f'{league}-up-{i}',
-        'date': future_dt.isoformat(),
-        'home': h,
-        'away': a,
-        'hs': None,
-        'as_': None,
-        'done': False,
-    })
-  return rows
+def _finalize_dataframe(df: pd.DataFrame, league_label: str, source_url: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    out = df.copy()
+    alias_map = {
+        "player_name": ["player_name", "PLAYER_NAME", "player", "Player", "name", "NAME"],
+        "team": ["team", "TEAM_ABBREVIATION", "team_abbreviation", "team_name", "TEAM_NAME", "teamCode"],
+        "game_date": ["game_date", "GAME_DATE", "date", "DATE"],
+        "minutes": ["minutes", "MIN", "min", "mp", "MP", "time"],
+        "pts": ["pts", "PTS", "points", "POINTS"],
+        "reb": ["reb", "REB", "rebounds", "REBOUNDS", "trb"],
+        "ast": ["ast", "AST", "assists", "ASSISTS"],
+    }
+
+    for target, candidates in alias_map.items():
+        if target not in out.columns:
+            for cand in candidates:
+                if cand in out.columns:
+                    out[target] = out[cand]
+                    break
+        if target not in out.columns:
+            out[target] = "" if target in {"player_name", "team", "game_date"} else 0.0
+
+    out["player_name"] = out["player_name"].astype(str).str.strip()
+    out["team"] = out["team"].astype(str).str.strip()
+    out["game_date"] = pd.to_datetime(out["game_date"], errors="coerce")
+    out["minutes"] = out["minutes"].apply(_parse_minutes)
+
+    for stat_col in ["pts", "reb", "ast"]:
+        out[stat_col] = pd.to_numeric(out[stat_col], errors="coerce").fillna(0.0)
+
+    out = out[out["player_name"] != ""].copy()
+    out["league"] = league_label
+    out["source_url"] = source_url
+    return out[STANDARD_COLUMNS].reset_index(drop=True)
 
 
-def nba_games():
-  out = {}
-  # Ζητάμε μέρα-μέρα γύρω από τη σημερινή ημερομηνία ώστε το ESPN να μην βγάζει 400
-  for off in range(-7, 8):
-    day_str = (now + dt.timedelta(days=off)).strftime('%Y%m%d')
-    try:
-      d = get_json(
-          'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard',
-          {'dates': day_str},
-      )
-      for e in d.get('events', []):
-        c = e['competitions'][0]
-        t = {x['homeAway']: x for x in c['competitors']}
-        h, a = t.get('home'), t.get('away')
-        if not h or not a:
-          continue
-        done = bool(c.get('status', {}).get('type', {}).get('completed', False))
-        out[e['id']] = {
-            'id': e['id'],
-            'date': e.get('date', now.isoformat()),
-            'home': h['team']['displayName'],
-            'away': a['team']['displayName'],
-            'hs': int(h['score']) if done and h.get('score') else None,
-            'as_': int(a['score']) if done and a.get('score') else None,
-            'done': done,
-        }
-    except Exception:
-      continue
-  if out:
-    return list(out.values())
-  prev = load_existing('nba_games')
-  return prev if prev else sample_games('nba')
+def fetch_nba_from_nbacom(season: str = "2026-27", season_type: str = "Regular Season") -> pd.DataFrame:
+    """Φέρνει όλα τα δεδομένα παικτών αποκλειστικά από nba.com / stats.nba.com."""
+    source_url = "https://www.nba.com/"
+    endpoint = "https://stats.nba.com/stats/leaguegamelog"
+    params = {
+        "Counter": "0",
+        "Direction": "DESC",
+        "LeagueID": "00",
+        "PlayerOrTeam": "P",
+        "Season": season,
+        "SeasonType": season_type,
+        "Sorter": "DATE",
+    }
+
+    response = _request_with_retry(endpoint, headers=NBA_HEADERS, params=params, timeout=25, retries=2)
+    payload = response.json()
+    result_sets = payload.get("resultSets", [])
+    if not result_sets:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    headers = result_sets[0].get("headers", [])
+    rows = result_sets[0].get("rowSet", [])
+    if not rows:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    raw_df = pd.DataFrame(rows, columns=headers)
+    return _finalize_dataframe(raw_df, league_label="NBA", source_url=source_url)
 
 
-def euro_games():
-  urls = [
-      (
-          'https://api-live.euroleague.net/v1/results',
-          {'seasonCode': f'E{year}'},
-      ),
-      (
-          'https://api-live.euroleague.net/v1/results',
-          {'seasonCode': f'E{year-1}'},
-      ),
-      ('https://api-live.euroleague.net/v2/competitions/E/games', None),
-  ]
-  out = []
-  for u, params in urls:
-    try:
-      d = get_json(u, params)
-      rows = (
-          d
-          if isinstance(d, list)
-          else (d.get('data') or d.get('results') or d.get('items') or [])
-      )
-      for g in rows:
-        if not isinstance(g, dict):
-          continue
-        x = {str(k).lower(): v for k, v in g.items()}
-        h = x.get('hometeam') or x.get('home') or x.get('local')
-        a = x.get('awayteam') or x.get('away') or x.get('road')
-        date = x.get('date') or x.get('gamedate') or x.get('startDate')
-        if not h or not a or not date:
-          continue
-
-        def name(t):
-          if isinstance(t, dict):
-            return (
-                t.get('name') or t.get('clubName') or t.get('code') or 'Team'
-            )
-          return str(t)
-
-        hs = x.get('homepoints', x.get('homescore'))
-        av = x.get('awaypoints', x.get('awayscore'))
-        done = bool(x.get('played', x.get('isfinished', False))) or (
-            hs is not None and av is not None and (int(hs) + int(av) > 0)
+def _extract_records_from_json_obj(obj: Any, records: list[dict[str, Any]]) -> None:
+    if isinstance(obj, dict):
+        lower_keys = {str(k).lower(): v for k, v in obj.items()}
+        player_val = (
+            lower_keys.get("playername")
+            or lower_keys.get("player_name")
+            or lower_keys.get("fullname")
+            or lower_keys.get("full_name")
         )
-        out.append({
-            'id': f"{x.get('gamecode', len(out))}",
-            'date': str(pd.to_datetime(date, utc=True)),
-            'home': name(h),
-            'away': name(a),
-            'hs': int(hs) if done and hs is not None else None,
-            'as_': int(av) if done and av is not None else None,
-            'done': done,
-        })
-      if out:
-        return out
-    except Exception:
-      continue
-  prev = load_existing('euro_games')
-  return prev if prev else sample_games('euro')
+        has_stats = any(k in lower_keys for k in ["pts", "points", "reb", "rebounds", "ast", "assists"])
+        if player_val and has_stats:
+            team_val = (
+                lower_keys.get("teamname")
+                or lower_keys.get("team_name")
+                or lower_keys.get("teamcode")
+                or lower_keys.get("team")
+                or ""
+            )
+            records.append(
+                {
+                    "player_name": player_val,
+                    "team": team_val,
+                    "game_date": lower_keys.get("gamedate") or lower_keys.get("game_date") or lower_keys.get("date") or "",
+                    "minutes": lower_keys.get("minutes") or lower_keys.get("min") or lower_keys.get("time") or 0.0,
+                    "pts": lower_keys.get("pts") or lower_keys.get("points") or 0.0,
+                    "reb": lower_keys.get("reb") or lower_keys.get("rebounds") or 0.0,
+                    "ast": lower_keys.get("ast") or lower_keys.get("assists") or 0.0,
+                }
+            )
+        for v in obj.values():
+            _extract_records_from_json_obj(v, records)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_records_from_json_obj(item, records)
 
 
-def nba_stats(players):
-  try:
-    from nba_api.stats.endpoints import leaguedashplayerstats, leaguedashteamstats
+def fetch_euroleague_from_site() -> pd.DataFrame:
+    """Φέρνει δεδομένα αποκλειστικά από https://www.euroleaguebasketball.net/el/euroleague/."""
+    response = _request_with_retry(EUROLEAGUE_URL, headers=EUROLEAGUE_HEADERS, timeout=25, retries=2)
+    html_text = response.text
 
-    cls = (
-        leaguedashplayerstats.LeagueDashPlayerStats
-        if players
-        else leaguedashteamstats.LeagueDashTeamStats
+    collected_frames: list[pd.DataFrame] = []
+
+    # 1. Προσπάθεια εξαγωγής ενσωματωμένων JSON δεδομένων από τη σελίδα (π.χ. __NEXT_DATA__)
+    next_data_match = re.search(
+        r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+        html_text,
+        flags=re.DOTALL,
     )
-    df = cls(season=f'{year}-{(year+1)%100:02d}', timeout=15).get_data_frames()[
-        0
-    ]
-    if not df.empty:
-      return json.loads(df.head(50).to_json(orient='records'))
-  except Exception:
-    pass
-  name = 'nba_players' if players else 'nba_teams'
-  prev = load_existing(name)
-  if prev:
-    return prev
-  return (
-      [
-          {
-              'PLAYER_NAME': 'Jayson Tatum',
-              'TEAM_ABBREVIATION': 'BOS',
-              'PTS': 26.8,
-              'REB': 8.2,
-              'AST': 4.9,
-          },
-          {
-              'PLAYER_NAME': 'Nikola Jokic',
-              'TEAM_ABBREVIATION': 'DEN',
-              'PTS': 26.4,
-              'REB': 12.4,
-              'AST': 9.0,
-          },
-      ]
-      if players
-      else [
-          {
-              'TEAM_NAME': 'Boston Celtics',
-              'W': 64,
-              'L': 18,
-              'PTS': 120.6,
-          },
-          {
-              'TEAM_NAME': 'Denver Nuggets',
-              'W': 57,
-              'L': 25,
-              'PTS': 114.9,
-          },
-      ]
-  )
+    if next_data_match:
+        try:
+            parsed_json = json.loads(next_data_match.group(1))
+            json_records: list[dict[str, Any]] = []
+            _extract_records_from_json_obj(parsed_json, json_records)
+            if json_records:
+                collected_frames.append(pd.DataFrame(json_records))
+        except Exception:
+            pass
 
-
-def euro_stats(kind):
-  for s in [f'E{year}', f'E{year-1}']:
+    # 2. Προσπάθεια ανάγνωσης HTML πινάκων απευθείας από τη σελίδα
     try:
-      d = get_json(
-          f'https://api-live.euroleague.net/v2/competitions/E/seasons/{s}/stats/{kind}',
-          {'limit': 100},
-      )
-      rows = (
-          d
-          if isinstance(d, list)
-          else (d.get('data') or d.get('results') or [])
-      )
-      if rows:
-        return rows
+        tables = pd.read_html(io.StringIO(html_text))
+        for tbl in tables:
+            if tbl is None or tbl.empty:
+                continue
+            cols_lower = [str(c).strip().lower() for c in tbl.columns]
+            if any(k in " ".join(cols_lower) for k in ["pts", "reb", "ast", "player", "παίκτ"]):
+                collected_frames.append(tbl)
     except Exception:
-      continue
-  name = f'euro_{kind}'
-  prev = load_existing(name)
-  if prev:
-    return prev
-  return (
-      [
-          {
-              'player': 'Kendrick Nunn',
-              'team': 'Panathinaikos AKTOR',
-              'pts': 18.5,
-              'pir': 19.2,
-          },
-          {
-              'player': 'Sasha Vezenkov',
-              'team': 'Olympiacos BC',
-              'pts': 17.8,
-              'pir': 21.0,
-          },
-      ]
-      if kind == 'players'
-      else [
-          {
-              'team': 'Panathinaikos AKTOR',
-              'wins': 22,
-              'losses': 12,
-              'pts': 85.4,
-          },
-          {'team': 'Olympiacos BC', 'wins': 24, 'losses': 10, 'pts': 86.1},
-      ]
-  )
-
-
-def hack():
-  try:
-    base = 'https://hackastat.eu/en/home-page-eng/'
-    r = requests.get(base, timeout=15, headers=HEADERS)
-    r.raise_for_status()
-    urls = [base]
-    for href in re.findall(r'href=[\"\']([^\"\']+)', r.text):
-      u = urljoin(base, href)
-      if urlparse(u).hostname in ('hackastat.eu', 'www.hackastat.eu') and re.search(
-          'euroleague|team.stats|player.stats', u, re.I
-      ):
-        if u not in urls:
-          urls.append(u)
-    out = []
-    for u in urls[:6]:
-      try:
-        rr = requests.get(u, timeout=15, headers=HEADERS)
-        rr.raise_for_status()
-        for t in pd.read_html(StringIO(rr.text)):
-          t.columns = [str(c) for c in t.columns]
-          out.append(
-              {'url': u, 'rows': json.loads(t.to_json(orient='records'))}
-          )
-      except Exception:
-        continue
-    if out:
-      return out
-  except Exception:
-    pass
-  prev = load_existing('hack')
-  if prev:
-    return prev
-  return [{
-      'url': 'fallback://hack-a-stat',
-      'rows': [
-          {
-              'Player': 'Mathias Lessort',
-              'Team': 'Panathinaikos AKTOR',
-              'FT%': '61.5%',
-          },
-          {'Player': 'Ioannis Papapetrou', 'Team': 'PAO', 'FT%': '74.0%'},
-      ],
-  }]
-
-
-def run_step(name, fn, fallback_fn=None):
-  try:
-    val = fn()
-    if not val and fallback_fn:
-      val = fallback_fn()
-    if not val:
-      raise ValueError('Empty data')
-    write_json(name, val)
-    status[name] = {'ok': True, 'count': len(val), 'time': now.isoformat()}
-    return val
-  except Exception as e:
-    if fallback_fn:
-      try:
-        val = fallback_fn()
-        if val:
-          write_json(name, val)
-          status[name] = {
-              'ok': True,
-              'fallback': True,
-              'count': len(val),
-              'error': str(e),
-              'time': now.isoformat(),
-          }
-          return val
-      except Exception:
         pass
-    status[name] = {'ok': False, 'error': str(e), 'time': now.isoformat()}
-    return None
+
+    if not collected_frames:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    combined = pd.concat(collected_frames, ignore_index=True)
+    return _finalize_dataframe(combined, league_label="EuroLeague", source_url=EUROLEAGUE_URL)
 
 
-if __name__ == '__main__':
-  status = {}
-  g_nba = run_step('nba_games', nba_games, lambda: sample_games('nba'))
-  g_euro = run_step('euro_games', euro_games, lambda: sample_games('euro'))
-  run_step('nba_players', lambda: nba_stats(True))
-  run_step('nba_teams', lambda: nba_stats(False))
-  run_step('euro_players', lambda: euro_stats('players'))
-  run_step('euro_teams', lambda: euro_stats('teams'))
-  run_step('hack', hack)
-
-  for league, games_data in [('nba', g_nba), ('euro', g_euro)]:
-    if games_data:
-      try:
-        preds = predict(games_data, now.isoformat())
-        write_json(league + '_predictions', preds)
-        status[league + '_predictions'] = {
-            'ok': True,
-            'count': len(preds),
-            'time': now.isoformat(),
-        }
-      except Exception as e:
-        status[league + '_predictions'] = {
-            'ok': False,
-            'error': str(e),
-            'time': now.isoformat(),
-        }
-    else:
-      status[league + '_predictions'] = {
-          'ok': False,
-          'error': 'No games available',
-          'time': now.isoformat(),
-      }
-
-  write_json('status', status)
+def load_league_data(league: str, nba_season: str = "2026-27") -> pd.DataFrame:
+    """Ενιαία είσοδος δεδομένων: NBA από nba.com, EuroLeague από euroleaguebasketball.net."""
+    normalized = (league or "").strip().lower().replace(" ", "")
+    if normalized == "nba":
+        return fetch_nba_from_nbacom(season=nba_season)
+    if normalized == "euroleague":
+        return fetch_euroleague_from_site()
+    raise ValueError(f"Μη υποστηριζόμενη διοργάνωση: {league}")
 
