@@ -1,11 +1,14 @@
 import io
 import json
+import os
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 import pandas as pd
 import requests
 
+DATA_DIR = "data"
 
 NBA_HEADERS = {
     "User-Agent": (
@@ -125,7 +128,6 @@ def _finalize_dataframe(df: pd.DataFrame, league_label: str, source_url: str) ->
 
 
 def fetch_nba_from_nbacom(season: str = "2026-27", season_type: str = "Regular Season") -> pd.DataFrame:
-    """Φέρνει όλα τα δεδομένα παικτών αποκλειστικά από nba.com / stats.nba.com."""
     source_url = "https://www.nba.com/"
     endpoint = "https://stats.nba.com/stats/leaguegamelog"
     params = {
@@ -190,13 +192,10 @@ def _extract_records_from_json_obj(obj: Any, records: list[dict[str, Any]]) -> N
 
 
 def fetch_euroleague_from_site() -> pd.DataFrame:
-    """Φέρνει δεδομένα αποκλειστικά από https://www.euroleaguebasketball.net/el/euroleague/."""
     response = _request_with_retry(EUROLEAGUE_URL, headers=EUROLEAGUE_HEADERS, timeout=25, retries=2)
     html_text = response.text
-
     collected_frames: list[pd.DataFrame] = []
 
-    # 1. Προσπάθεια εξαγωγής ενσωματωμένων JSON δεδομένων από τη σελίδα (π.χ. __NEXT_DATA__)
     next_data_match = re.search(
         r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
         html_text,
@@ -212,7 +211,6 @@ def fetch_euroleague_from_site() -> pd.DataFrame:
         except Exception:
             pass
 
-    # 2. Προσπάθεια ανάγνωσης HTML πινάκων απευθείας από τη σελίδα
     try:
         tables = pd.read_html(io.StringIO(html_text))
         for tbl in tables:
@@ -231,8 +229,53 @@ def fetch_euroleague_from_site() -> pd.DataFrame:
     return _finalize_dataframe(combined, league_label="EuroLeague", source_url=EUROLEAGUE_URL)
 
 
+def build_player_per_minute_stats(df: pd.DataFrame) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        return []
+
+    grouped = (
+        df.groupby(["player_name", "team", "league"], as_index=False)[["minutes", "pts", "reb", "ast"]]
+        .sum()
+    )
+    rows: list[dict[str, Any]] = []
+    for _, r in grouped.iterrows():
+        mins = float(r["minutes"] or 0.0)
+        pts = float(r["pts"] or 0.0)
+        reb = float(r["reb"] or 0.0)
+        ast = float(r["ast"] or 0.0)
+        pts_per_min = round(pts / mins, 3) if mins > 0 else 0.0
+        reb_per_min = round(reb / mins, 3) if mins > 0 else 0.0
+        ast_per_min = round(ast / mins, 3) if mins > 0 else 0.0
+        rows.append(
+            {
+                "player_name": r["player_name"],
+                "team": r["team"],
+                "league": r["league"],
+                "minutes": round(mins, 1),
+                "pts": round(pts, 1),
+                "reb": round(reb, 1),
+                "ast": round(ast, 1),
+                "pts_per_min": pts_per_min,
+                "reb_per_min": reb_per_min,
+                "ast_per_min": ast_per_min,
+                "pts_per_36": round(pts_per_min * 36.0, 1),
+                "reb_per_36": round(reb_per_min * 36.0, 1),
+                "ast_per_36": round(ast_per_min * 36.0, 1),
+            }
+        )
+    return rows
+
+
+def save_json_if_non_empty(path: str, payload: list[dict[str, Any]]) -> bool:
+    if not payload:
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return True
+
+
 def load_league_data(league: str, nba_season: str = "2026-27") -> pd.DataFrame:
-    """Ενιαία είσοδος δεδομένων: NBA από nba.com, EuroLeague από euroleaguebasketball.net."""
     normalized = (league or "").strip().lower().replace(" ", "")
     if normalized == "nba":
         return fetch_nba_from_nbacom(season=nba_season)
@@ -240,3 +283,43 @@ def load_league_data(league: str, nba_season: str = "2026-27") -> pd.DataFrame:
         return fetch_euroleague_from_site()
     raise ValueError(f"Μη υποστηριζόμενη διοργάνωση: {league}")
 
+
+def main() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    status_path = os.path.join(DATA_DIR, "status.json")
+    status_data: dict[str, Any] = {}
+    if os.path.exists(status_path):
+        try:
+            with open(status_path, "r", encoding="utf-8") as f:
+                status_data = json.load(f)
+        except Exception:
+            status_data = {}
+
+    for league_key, status_key, stats_file in [
+        ("NBA", "nba_players", os.path.join(DATA_DIR, "nba_player_stats.json")),
+        ("EuroLeague", "euro_players", os.path.join(DATA_DIR, "euro_player_stats.json")),
+    ]:
+        try:
+            df = load_league_data(league_key)
+            player_stats = build_player_per_minute_stats(df)
+            saved = save_json_if_non_empty(stats_file, player_stats)
+            status_data[status_key] = {
+                "ok": True,
+                "count": len(player_stats),
+                "saved": saved,
+                "time": now_iso,
+            }
+        except Exception as exc:
+            status_data[status_key] = {
+                "ok": False,
+                "error": str(exc),
+                "time": now_iso,
+            }
+
+    with open(status_path, "w", encoding="utf-8") as f:
+        json.dump(status_data, f, ensure_ascii=False, indent=2)
+
+
+if __name__ == "__main__":
+    main()
