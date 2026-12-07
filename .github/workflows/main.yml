@@ -32,9 +32,17 @@ jobs:
 
       - name: Commit changes if any
         run: |
+          rm -rf __pycache__ */__pycache__
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add -A
-          git diff --staged --quiet || git commit -m "Update predictions data"
-          git pull --rebase origin main
-          git push origin HEAD:main
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Update predictions data"
+          git fetch origin main
+          git checkout -B main
+          git reset --soft origin/main
+          git commit -m "Update predictions data"
+          git push -f origin main
