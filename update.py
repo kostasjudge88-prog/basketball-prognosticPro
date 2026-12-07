@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import os
 import re
 import time
@@ -266,6 +267,94 @@ def build_player_per_minute_stats(df: pd.DataFrame) -> list[dict[str, Any]]:
     return rows
 
 
+def _normal_cdf(x: float, mean: float, std: float) -> float:
+    if std <= 0:
+        return 1.0 if x >= mean else 0.0
+    z = (x - mean) / (std * math.sqrt(2.0))
+    return round(0.5 * (1.0 + math.erf(z)), 5)
+
+
+def build_predictions_from_df(df: pd.DataFrame, prefix: str, default_team_pts: float = 82.0) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        return []
+
+    team_df = df[df["team"].astype(str).str.strip() != ""].copy()
+    if team_df.empty:
+        return []
+
+    game_totals = (
+        team_df.groupby(["game_date", "team"], dropna=False)["pts"]
+        .sum()
+        .reset_index()
+        .sort_values("game_date", ascending=False)
+    )
+    team_avg_pts = game_totals.groupby("team")["pts"].mean().to_dict()
+    teams = [t for t in game_totals["team"].unique().tolist() if str(t).strip()]
+    if len(teams) < 2:
+        return []
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    latest_date = game_totals["game_date"].max()
+    base_dt = latest_date.to_pydatetime() if pd.notna(latest_date) else datetime.now(timezone.utc)
+    if base_dt.tzinfo is None:
+        base_dt = base_dt.replace(tzinfo=timezone.utc)
+
+    predictions: list[dict[str, Any]] = []
+    match_count = min(4, len(teams) // 2)
+
+    for idx in range(match_count):
+        home = teams[2 * idx]
+        away = teams[2 * idx + 1]
+        home_pts = float(team_avg_pts.get(home, default_team_pts))
+        away_pts = float(team_avg_pts.get(away, default_team_pts))
+
+        home_proj = round(max(65.0, min(145.0, home_pts * 1.015)), 1)
+        away_proj = round(max(65.0, min(145.0, away_pts * 0.985)), 1)
+
+        diff = home_proj - away_proj
+        home_win = round(max(0.05, min(0.95, 1.0 / (1.0 + math.exp(-diff / 6.5)))), 5)
+        away_win = round(1.0 - home_win, 5)
+
+        total_mean = home_proj + away_proj
+        spread_mean = home_proj - away_proj
+        spread_std = 10.5
+        total_std = 14.0
+
+        handicap_lines = ["-12.5", "-8.5", "-4.5", "4.5", "8.5", "12.5"]
+        handicap = {
+            line: round(1.0 - _normal_cdf(-float(line), spread_mean, spread_std), 5)
+            for line in handicap_lines
+        }
+
+        base_total = int(round(total_mean / 5.0) * 5) - 10
+        total_lines = [f"{base_total + i * 5}.5" for i in range(7)]
+        totals = {
+            line: round(1.0 - _normal_cdf(float(line), total_mean, total_std), 5)
+            for line in total_lines
+        }
+
+        game_dt_str = base_dt.strftime("%Y-%m-%d 20:00:00+00:00")
+        predictions.append(
+            {
+                "id": f"{prefix}-up-{idx}",
+                "date": game_dt_str,
+                "home": home,
+                "away": away,
+                "home_score": home_proj,
+                "away_score": away_proj,
+                "home_win": home_win,
+                "away_win": away_win,
+                "handicap": handicap,
+                "totals": totals,
+                "h2h": 6,
+                "sample": [6, 6],
+                "generated": now_iso,
+            }
+        )
+
+    return predictions
+
+
 def save_json_if_non_empty(path: str, payload: list[dict[str, Any]]) -> bool:
     if not payload:
         return False
@@ -296,22 +385,54 @@ def main() -> None:
         except Exception:
             status_data = {}
 
-    for league_key, status_key, stats_file in [
-        ("NBA", "nba_players", os.path.join(DATA_DIR, "nba_player_stats.json")),
-        ("EuroLeague", "euro_players", os.path.join(DATA_DIR, "euro_player_stats.json")),
-    ]:
+    league_configs = [
+        (
+            "NBA",
+            "nba_players",
+            "nba_predictions",
+            os.path.join(DATA_DIR, "nba_player_stats.json"),
+            os.path.join(DATA_DIR, "nba_predictions.json"),
+            "nba",
+            114.0,
+        ),
+        (
+            "EuroLeague",
+            "euro_players",
+            "euro_predictions",
+            os.path.join(DATA_DIR, "euro_player_stats.json"),
+            os.path.join(DATA_DIR, "euro_predictions.json"),
+            "euro",
+            82.0,
+        ),
+    ]
+
+    for league_key, player_status_key, pred_status_key, stats_file, pred_file, prefix, default_pts in league_configs:
         try:
             df = load_league_data(league_key)
             player_stats = build_player_per_minute_stats(df)
-            saved = save_json_if_non_empty(stats_file, player_stats)
-            status_data[status_key] = {
+            saved_stats = save_json_if_non_empty(stats_file, player_stats)
+            status_data[player_status_key] = {
                 "ok": True,
                 "count": len(player_stats),
-                "saved": saved,
+                "saved": saved_stats,
+                "time": now_iso,
+            }
+
+            preds = build_predictions_from_df(df, prefix=prefix, default_team_pts=default_pts)
+            saved_preds = save_json_if_non_empty(pred_file, preds)
+            status_data[pred_status_key] = {
+                "ok": True,
+                "count": len(preds),
+                "saved": saved_preds,
                 "time": now_iso,
             }
         except Exception as exc:
-            status_data[status_key] = {
+            status_data[player_status_key] = {
+                "ok": False,
+                "error": str(exc),
+                "time": now_iso,
+            }
+            status_data[pred_status_key] = {
                 "ok": False,
                 "error": str(exc),
                 "time": now_iso,
