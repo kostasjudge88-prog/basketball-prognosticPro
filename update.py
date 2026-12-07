@@ -52,8 +52,8 @@ def _request_with_retry(
     url: str,
     headers: dict[str, str],
     params: dict[str, Any] | None = None,
-    timeout: int = 25,
-    retries: int = 2,
+    timeout: int = 40,
+    retries: int = 3,
 ) -> requests.Response:
     last_error: Exception | None = None
     for attempt in range(retries + 1):
@@ -64,7 +64,7 @@ def _request_with_retry(
         except Exception as exc:
             last_error = exc
             if attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(3.0 * (attempt + 1))
     raise RuntimeError(f"Αποτυχία σύνδεσης στο {url}: {last_error}")
 
 
@@ -141,7 +141,7 @@ def fetch_nba_from_nbacom(season: str = "2026-27", season_type: str = "Regular S
         "Sorter": "DATE",
     }
 
-    response = _request_with_retry(endpoint, headers=NBA_HEADERS, params=params, timeout=25, retries=2)
+    response = _request_with_retry(endpoint, headers=NBA_HEADERS, params=params, timeout=40, retries=3)
     payload = response.json()
     result_sets = payload.get("resultSets", [])
     if not result_sets:
@@ -193,7 +193,7 @@ def _extract_records_from_json_obj(obj: Any, records: list[dict[str, Any]]) -> N
 
 
 def fetch_euroleague_from_site() -> pd.DataFrame:
-    response = _request_with_retry(EUROLEAGUE_URL, headers=EUROLEAGUE_HEADERS, timeout=25, retries=2)
+    response = _request_with_retry(EUROLEAGUE_URL, headers=EUROLEAGUE_HEADERS, timeout=40, retries=3)
     html_text = response.text
     collected_frames: list[pd.DataFrame] = []
 
@@ -228,6 +228,19 @@ def fetch_euroleague_from_site() -> pd.DataFrame:
 
     combined = pd.concat(collected_frames, ignore_index=True)
     return _finalize_dataframe(combined, league_label="EuroLeague", source_url=EUROLEAGUE_URL)
+
+
+def load_cached_games_df(games_file: str, league_label: str, source_url: str) -> pd.DataFrame:
+    if not os.path.exists(games_file):
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    try:
+        with open(games_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, list) and raw:
+            return _finalize_dataframe(pd.DataFrame(raw), league_label=league_label, source_url=source_url)
+    except Exception:
+        pass
+    return pd.DataFrame(columns=STANDARD_COLUMNS)
 
 
 def build_player_per_minute_stats(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -390,53 +403,61 @@ def main() -> None:
             "NBA",
             "nba_players",
             "nba_predictions",
+            os.path.join(DATA_DIR, "nba_games.json"),
             os.path.join(DATA_DIR, "nba_player_stats.json"),
             os.path.join(DATA_DIR, "nba_predictions.json"),
             "nba",
             114.0,
+            EUROLEAGUE_URL,
         ),
         (
             "EuroLeague",
             "euro_players",
             "euro_predictions",
+            os.path.join(DATA_DIR, "euro_games.json"),
             os.path.join(DATA_DIR, "euro_player_stats.json"),
             os.path.join(DATA_DIR, "euro_predictions.json"),
             "euro",
             82.0,
+            EUROLEAGUE_URL,
         ),
     ]
 
-    for league_key, player_status_key, pred_status_key, stats_file, pred_file, prefix, default_pts in league_configs:
+    for league_key, player_status_key, pred_status_key, games_file, stats_file, pred_file, prefix, default_pts, src_url in league_configs:
+        source_url = "https://www.nba.com/" if league_key == "NBA" else src_url
         try:
             df = load_league_data(league_key)
-            player_stats = build_player_per_minute_stats(df)
-            saved_stats = save_json_if_non_empty(stats_file, player_stats)
-            status_data[player_status_key] = {
-                "ok": True,
-                "count": len(player_stats),
-                "saved": saved_stats,
-                "time": now_iso,
-            }
-
-            preds = build_predictions_from_df(df, prefix=prefix, default_team_pts=default_pts)
-            saved_preds = save_json_if_non_empty(pred_file, preds)
-            status_data[pred_status_key] = {
-                "ok": True,
-                "count": len(preds),
-                "saved": saved_preds,
-                "time": now_iso,
-            }
+            if df.empty:
+                df = load_cached_games_df(games_file, league_key, source_url)
+            used_fallback = False
         except Exception as exc:
-            status_data[player_status_key] = {
-                "ok": False,
-                "error": str(exc),
-                "time": now_iso,
-            }
-            status_data[pred_status_key] = {
-                "ok": False,
-                "error": str(exc),
-                "time": now_iso,
-            }
+            df = load_cached_games_df(games_file, league_key, source_url)
+            used_fallback = True
+            fallback_error = str(exc)
+
+        player_stats = build_player_per_minute_stats(df)
+        saved_stats = save_json_if_non_empty(stats_file, player_stats)
+        preds = build_predictions_from_df(df, prefix=prefix, default_team_pts=default_pts)
+        saved_preds = save_json_if_non_empty(pred_file, preds)
+
+        has_existing_preds = os.path.exists(pred_file) and os.path.getsize(pred_file) > 5
+        pred_ok = bool(preds) or has_existing_preds or not used_fallback
+
+        status_data[player_status_key] = {
+            "ok": True if (player_stats or not used_fallback) else False,
+            "count": len(player_stats),
+            "saved": saved_stats,
+            "fallback": used_fallback,
+            "time": now_iso,
+        }
+        status_data[pred_status_key] = {
+            "ok": pred_ok,
+            "count": len(preds),
+            "saved": saved_preds,
+            "fallback": used_fallback,
+            **({"warning": fallback_error} if used_fallback else {}),
+            "time": now_iso,
+        }
 
     with open(status_path, "w", encoding="utf-8") as f:
         json.dump(status_data, f, ensure_ascii=False, indent=2)
