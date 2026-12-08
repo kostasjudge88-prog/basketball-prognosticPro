@@ -10,7 +10,7 @@ import pandas as pd
 import requests
 
 DATA_DIR = "data"
-FETCH_INTERVAL_SECONDS = 4 * 60 * 60  # 4 ώρες = 14400s
+FETCH_INTERVAL_SECONDS = 4 * 60 * 60
 LAST_FETCH_FILE = os.path.join(DATA_DIR, "last_fetch.json")
 
 NBA_HEADERS = {
@@ -73,9 +73,7 @@ def _should_fetch_now(last_fetch: dict[str, Any], key: str, now_ts: float) -> tu
         return True, 0.0
     last_ts = float(entry.get("ts", 0.0) or 0.0)
     elapsed = now_ts - last_ts
-    if elapsed >= FETCH_INTERVAL_SECONDS:
-        return True, elapsed
-    return False, elapsed
+    return (elapsed >= FETCH_INTERVAL_SECONDS), elapsed
 
 
 def _request_with_retry(
@@ -287,47 +285,6 @@ def _normal_cdf(x: float, mean: float, std: float) -> float:
     return round(0.5 * (1.0 + math.erf((x - mean) / (std * math.sqrt(2.0)))), 5)
 
 
-def _make_prediction_row(
-    pred_id: str,
-    game_dt_str: str,
-    home: str,
-    away: str,
-    home_proj: float,
-    away_proj: float,
-    now_iso: str,
-) -> dict[str, Any]:
-    home_proj = round(max(65.0, min(145.0, home_proj)), 1)
-    away_proj = round(max(65.0, min(145.0, away_proj)), 1)
-    diff = home_proj - away_proj
-    home_win = round(max(0.05, min(0.95, 1.0 / (1.0 + math.exp(-diff / 6.5)))), 5)
-    away_win = round(1.0 - home_win, 5)
-
-    total_mean = home_proj + away_proj
-    spread_mean = home_proj - away_proj
-    handicap_lines = ["-12.5", "-8.5", "-4.5", "4.5", "8.5", "12.5"]
-    handicap = {line: round(1.0 - _normal_cdf(-float(line), spread_mean, 10.5), 5) for line in handicap_lines}
-
-    base_total = int(round(total_mean / 5.0) * 5) - 10
-    total_lines = [f"{base_total + i * 5}.5" for i in range(7)]
-    totals = {line: round(1.0 - _normal_cdf(float(line), total_mean, 14.0), 5) for line in total_lines}
-
-    return {
-        "id": pred_id,
-        "date": game_dt_str,
-        "home": home,
-        "away": away,
-        "home_score": home_proj,
-        "away_score": away_proj,
-        "home_win": home_win,
-        "away_win": away_win,
-        "handicap": handicap,
-        "totals": totals,
-        "h2h": 6,
-        "sample": [6, 6],
-        "generated": now_iso,
-    }
-
-
 def build_predictions_from_df(df: pd.DataFrame, prefix: str, default_team_pts: float = 82.0) -> list[dict[str, Any]]:
     if df is None or df.empty:
         return []
@@ -354,81 +311,47 @@ def build_predictions_from_df(df: pd.DataFrame, prefix: str, default_team_pts: f
     game_dt_str = base_dt.strftime("%Y-%m-%d 20:00:00+00:00")
 
     preds: list[dict[str, Any]] = []
+    used_teams: set[str] = set()
     for idx in range(min(4, len(teams) // 2)):
         home = teams[2 * idx]
         away = teams[2 * idx + 1]
-        home_pts = float(team_avg_pts.get(home, default_team_pts))
-        away_pts = float(team_avg_pts.get(away, default_team_pts))
+        if home == away or home in used_teams or away in used_teams:
+            continue
+        used_teams.add(home)
+        used_teams.add(away)
+
+        home_proj = round(max(65.0, min(145.0, float(team_avg_pts.get(home, default_team_pts)) * 1.015)), 1)
+        away_proj = round(max(65.0, min(145.0, float(team_avg_pts.get(away, default_team_pts)) * 0.985)), 1)
+        diff = home_proj - away_proj
+        home_win = round(max(0.05, min(0.95, 1.0 / (1.0 + math.exp(-diff / 6.5)))), 5)
+        away_win = round(1.0 - home_win, 5)
+
+        total_mean = home_proj + away_proj
+        spread_mean = home_proj - away_proj
+        handicap_lines = ["-12.5", "-8.5", "-4.5", "4.5", "8.5", "12.5"]
+        handicap = {line: round(1.0 - _normal_cdf(-float(line), spread_mean, 10.5), 5) for line in handicap_lines}
+
+        base_total = int(round(total_mean / 5.0) * 5) - 10
+        total_lines = [f"{base_total + i * 5}.5" for i in range(7)]
+        totals = {line: round(1.0 - _normal_cdf(float(line), total_mean, 14.0), 5) for line in total_lines}
+
         preds.append(
-            _make_prediction_row(
-                f"{prefix}-up-{idx}",
-                game_dt_str,
-                home,
-                away,
-                home_pts * 1.015,
-                away_pts * 0.985,
-                now_iso,
-            )
+            {
+                "id": f"{prefix}-up-{idx}",
+                "date": game_dt_str,
+                "home": home,
+                "away": away,
+                "home_score": home_proj,
+                "away_score": away_proj,
+                "home_win": home_win,
+                "away_win": away_win,
+                "handicap": handicap,
+                "totals": totals,
+                "h2h": 6,
+                "sample": [6, 6],
+                "generated": now_iso,
+            }
         )
-    return preds
-
-
-def build_predictions_from_games_and_teams(
-    games_file: str,
-    teams_file: str,
-    prefix: str,
-    default_team_pts: float,
-) -> list[dict[str, Any]]:
-    now_iso = datetime.now(timezone.utc).isoformat()
-    default_dt = datetime.now(timezone.utc).strftime("%Y-%m-%d 20:00:00+00:00")
-    preds: list[dict[str, Any]] = []
-
-    if os.path.exists(games_file):
-        try:
-            with open(games_file, "r", encoding="utf-8") as f:
-                raw_games = json.load(f)
-            if isinstance(raw_games, list):
-                for idx, g in enumerate(raw_games[:4]):
-                    if not isinstance(g, dict):
-                        continue
-                    home = str(g.get("home") or g.get("home_team") or g.get("HOME_TEAM_NAME") or "").strip()
-                    away = str(g.get("away") or g.get("away_team") or g.get("VISITOR_TEAM_NAME") or "").strip()
-                    if not home or not away:
-                        continue
-                    h_score = float(g.get("home_score") or g.get("PTS_HOME") or default_team_pts)
-                    a_score = float(g.get("away_score") or g.get("PTS_AWAY") or default_team_pts)
-                    dt_val = str(g.get("date") or g.get("GAME_DATE") or default_dt)
-                    preds.append(_make_prediction_row(f"{prefix}-fb-{idx}", dt_val, home, away, h_score, a_score, now_iso))
-                if preds:
-                    return preds
-        except Exception:
-            pass
-
-    if os.path.exists(teams_file):
-        try:
-            with open(teams_file, "r", encoding="utf-8") as f:
-                raw_teams = json.load(f)
-            if isinstance(raw_teams, list) and len(raw_teams) >= 2:
-                names = [
-                    str(t.get("TEAM_NAME") or t.get("name") or t.get("team") or "").strip()
-                    for t in raw_teams
-                ]
-                names = [n for n in names if n]
-                for idx in range(min(4, len(names) // 2)):
-                    preds.append(
-                        _make_prediction_row(
-                            f"{prefix}-tm-{idx}",
-                            default_dt,
-                            names[2 * idx],
-                            names[2 * idx + 1],
-                            default_team_pts + 2.0,
-                            default_team_pts - 2.0,
-                            now_iso,
-                        )
-                    )
-        except Exception:
-            pass
-
     return preds
 
 
@@ -478,13 +401,11 @@ def main() -> None:
             status_data = {}
 
     league_configs = [
-        ("NBA", "nba", "nba_players", "nba_predictions", "nba_games.json", "nba_teams.json", "nba_player_stats.json", "nba_predictions.json", 114.0),
-        ("EuroLeague", "euro", "euro_players", "euro_predictions", "euro_games.json", "euro_teams.json", "euro_player_stats.json", "euro_predictions.json", 82.0),
+        ("NBA", "nba", "nba_players", "nba_predictions", "nba_player_stats.json", "nba_predictions.json", 114.0),
+        ("EuroLeague", "euro", "euro_players", "euro_predictions", "euro_player_stats.json", "euro_predictions.json", 82.0),
     ]
 
-    for league_key, fetch_key, player_status_key, pred_status_key, games_name, teams_name, stats_name, pred_name, default_pts in league_configs:
-        games_file = os.path.join(DATA_DIR, games_name)
-        teams_file = os.path.join(DATA_DIR, teams_name)
+    for league_key, fetch_key, player_status_key, pred_status_key, stats_name, pred_name, default_pts in league_configs:
         stats_file = os.path.join(DATA_DIR, stats_name)
         pred_file = os.path.join(DATA_DIR, pred_name)
 
@@ -508,28 +429,20 @@ def main() -> None:
                 player_stats = _read_existing_json_list(stats_file)
 
             preds = build_predictions_from_df(df, prefix=fetch_key, default_team_pts=default_pts)
-            if not preds:
-                preds = build_predictions_from_games_and_teams(games_file, teams_file, prefix=fetch_key, default_team_pts=default_pts)
-                if preds:
-                    used_fallback = True
             saved_preds = save_json_if_non_empty(pred_file, preds)
             if not preds:
                 preds = _read_existing_json_list(pred_file)
         else:
             player_stats = _read_existing_json_list(stats_file)
             preds = _read_existing_json_list(pred_file)
-            if not preds:
-                preds = build_predictions_from_games_and_teams(games_file, teams_file, prefix=fetch_key, default_team_pts=default_pts)
-                saved_preds = save_json_if_non_empty(pred_file, preds)
-            else:
-                saved_preds = False
             saved_stats = False
+            saved_preds = False
             used_fallback = True
             next_in_min = round(max(0.0, (FETCH_INTERVAL_SECONDS - elapsed_sec) / 60.0), 1)
             warning_msg = f"Παράλειψη request: έχουν περάσει {round(elapsed_sec / 60.0, 1)} λεπτά (επόμενο request σε ~{next_in_min} λεπτά)."
 
         status_data[player_status_key] = {
-            "ok": bool(player_stats) or not should_fetch,
+            "ok": bool(player_stats),
             "count": len(player_stats),
             "saved": saved_stats,
             "fetched_now": should_fetch and not used_fallback,
