@@ -3,7 +3,7 @@ name: Update Predictions
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "0 */4 * * *"
 
 permissions:
   contents: write
@@ -41,8 +41,5 @@ jobs:
             exit 0
           fi
           git commit -m "Update predictions data"
-          git fetch origin main
-          git checkout -B main
-          git reset --soft origin/main
-          git commit -m "Update predictions data"
-          git push -f origin main
+          git pull --rebase origin main
+          git push origin main
