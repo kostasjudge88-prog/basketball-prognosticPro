@@ -14,7 +14,7 @@
     "count": 0,
     "saved": false,
     "fallback": true,
-    "time": "2026-12-07T16:08:57.545835+00:00"
+    "time": "2026-12-08T08:57:43.280670+00:00"
   },
   "nba_teams": {
     "ok": true,
@@ -26,7 +26,7 @@
     "count": 0,
     "saved": false,
     "fallback": true,
-    "time": "2026-12-07T16:08:57.545835+00:00"
+    "time": "2026-12-08T08:57:43.280670+00:00"
   },
   "euro_teams": {
     "ok": true,
@@ -44,7 +44,7 @@
     "saved": false,
     "fallback": true,
     "warning": "Αποτυχία σύνδεσης στο https://stats.nba.com/stats/leaguegamelog: HTTPSConnectionPool(host='stats.nba.com', port=443): Read timed out. (read timeout=40)",
-    "time": "2026-12-07T16:08:57.545835+00:00"
+    "time": "2026-12-08T08:57:43.280670+00:00"
   },
   "euro_predictions": {
     "ok": true,
@@ -52,6 +52,6 @@
     "saved": false,
     "fallback": true,
     "warning": "Αποτυχία σύνδεσης στο https://www.euroleaguebasketball.net/el/euroleague/: 429 Client Error: Too Many Requests for url: https://www.euroleaguebasketball.net/el/euroleague/",
-    "time": "2026-12-07T16:08:57.545835+00:00"
+    "time": "2026-12-08T08:57:43.280670+00:00"
   }
 }
