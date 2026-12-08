@@ -529,4 +529,28 @@ def main() -> None:
             warning_msg = f"Παράλειψη request: έχουν περάσει {round(elapsed_sec / 60.0, 1)} λεπτά (επόμενο request σε ~{next_in_min} λεπτά)."
 
         status_data[player_status_key] = {
-            "ok": bool(player_
+            "ok": bool(player_stats) or not should_fetch,
+            "count": len(player_stats),
+            "saved": saved_stats,
+            "fetched_now": should_fetch and not used_fallback,
+            "interval_hours": 4,
+            "time": now_iso,
+        }
+        status_data[pred_status_key] = {
+            "ok": bool(preds),
+            "count": len(preds),
+            "saved": saved_preds,
+            "fetched_now": should_fetch and not used_fallback,
+            "fallback": used_fallback,
+            "interval_hours": 4,
+            **({"warning": warning_msg} if warning_msg else {}),
+            "time": now_iso,
+        }
+
+    _save_last_fetch(last_fetch)
+    with open(status_path, "w", encoding="utf-8") as f:
+        json.dump(status_data, f, ensure_ascii=False, indent=2)
+
+
+if __name__ == "__main__":
+    main()
